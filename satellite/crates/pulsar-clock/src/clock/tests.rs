@@ -693,16 +693,73 @@ async fn auto_brightness_off_ignores_the_light() {
             // applies the new light.
             let mut dimmer = AmbientDimmer::new();
             dimmer.update(0.0);
-            assert!(dimmer.update(1000.0));
+            let mut steps = 0;
+            while !dimmer.update(50.0) {
+                steps += 1;
+                assert!(steps < 30, "dimmer did not react to steady light");
+            }
             let (half, half_lit) = (level(0.5, 1.0), level(0.5, dimmer.factor()));
             assert!(![5, 255].contains(&half) && ![3, 5, 255, half].contains(&half_lit));
-            clock.set_ambient_lux(1000.0);
+            for _ in 0..=steps {
+                clock.set_ambient_lux(50.0);
+            }
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert_eq!(take(&current), "");
             clock.set_brightness(0.5);
             assert_eq!(next().await, half.to_string());
             clock.set_auto_brightness(true);
             assert_eq!(next().await, half_lit.to_string());
+            drop(clock);
+            assert!(actors::join_all(Duration::from_secs(1)).await);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambient_change_fades_one_step_at_a_time_and_manual_cancels_fade() {
+    let (m, root) = temp_model!("fade", b"yandex,cucumber\0", "clock-");
+    let chip = root.0.join("chip");
+    std::fs::create_dir_all(&chip).unwrap();
+    let current = chip.join("current");
+    std::fs::write(&current, "").unwrap();
+    let led = root.0.join("clock-a1");
+    std::fs::create_dir_all(&led).unwrap();
+    std::fs::write(led.join("brightness"), "").unwrap();
+    std::os::unix::fs::symlink(&chip, led.join("device")).unwrap();
+
+    let take = |p: &std::path::Path| {
+        let v = std::fs::read_to_string(p).unwrap();
+        std::fs::write(p, "").unwrap();
+        v
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let clock = spawn(m);
+            assert_eq!(take(&current), "255");
+            // Первое чтение применяется сразу.
+            clock.set_ambient_lux(0.0);
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "5");
+            // Последующее изменение освещённости плавно идёт шагом +1 каждые FADE_STEP_MS.
+            for _ in 0..10 {
+                clock.set_ambient_lux(50.0);
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "6");
+            tokio::time::advance(Duration::from_millis(FADE_STEP_MS)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "7");
+            tokio::time::advance(Duration::from_millis(FADE_STEP_MS)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "8");
+            // Ручная яркость прерывает плавный переход и применяется сразу.
+            clock.set_brightness(0.0);
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "0");
+            tokio::time::advance(Duration::from_millis(FADE_STEP_MS * 3)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(take(&current), "");
             drop(clock);
             assert!(actors::join_all(Duration::from_secs(1)).await);
         })

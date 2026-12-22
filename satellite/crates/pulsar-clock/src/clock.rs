@@ -66,6 +66,8 @@ const TEMPORARY_MS: i64 = 5000;
 const TEMPORARY_MAX_S: i64 = 3600;
 /// Animation frame step (the stock patterns use 20 ms frames).
 const FX_FRAME_MS: i64 = 20;
+/// Шаг плавного изменения яркости автоподстройки (±1 единица раз в 20 мс).
+const FADE_STEP_MS: u64 = 20;
 /// Level meter redraw while shown.
 const MUSIC_FRAME_MS: i64 = 40;
 /// Meters fall with this time constant.
@@ -679,6 +681,23 @@ impl Leds {
         self.center_last = -1;
     }
 
+    /// Погашенные сегменты остаются `0` при любом `on_value`: переписываем только горящие.
+    fn forget_lit(&mut self) {
+        for digit in &mut self.seg_last {
+            for v in digit {
+                if *v > 0 {
+                    *v = -1;
+                }
+            }
+        }
+        if self.colon_last > 0 {
+            self.colon_last = -1;
+        }
+        if self.center_last > 0 {
+            self.center_last = -1;
+        }
+    }
+
     fn scaled(&self, v: u8) -> i32 {
         (i32::from(v) * self.on_value + 127) / 255
     }
@@ -727,7 +746,7 @@ impl Leds {
         } else {
             // Lit segments are rewritten with the new value on the next refresh.
             self.on_value = lvl;
-            self.forget_written();
+            self.forget_lit();
         }
         true
     }
@@ -764,6 +783,8 @@ enum Timer {
     Tick,
     /// One-shot frame timer of moving content, re-armed by every refresh.
     Anim,
+    /// Плавный переход яркости при изменении освещённости.
+    Fade,
 }
 
 struct Clock {
@@ -776,20 +797,62 @@ struct Clock {
     /// false: the level is the user brightness alone; readings still feed `dimmer`, so turning
     /// it back on applies the current light at once.
     auto_bri: bool,
+    target_level: i32,
     refreshes: u32,
     timers: Timers<Timer>,
 }
 
 impl Clock {
-    fn apply_level(&mut self) {
+    fn desired_level(&self) -> i32 {
         let ambient = if self.auto_bri {
             self.dimmer.factor()
         } else {
             1.0
         };
-        let lvl = level(self.user_bri, ambient);
+        level(self.user_bri, ambient)
+    }
+
+    fn apply_level(&mut self) {
+        self.timers.cancel(Timer::Fade);
+        let lvl = self.desired_level();
+        self.target_level = lvl;
         if self.leds.set_level(lvl) {
             debug!("{}", msg::level(language(), lvl, self.user_bri, self.lux));
+        }
+    }
+
+    fn fade_level(&mut self) {
+        let lvl = self.desired_level();
+        let prev_target = self.target_level;
+        let was_idle = prev_target == self.leds.level_last;
+        self.target_level = lvl;
+        if self.leds.level_last == lvl {
+            self.timers.cancel(Timer::Fade);
+            return;
+        }
+        if lvl != prev_target {
+            debug!("{}", msg::level(language(), lvl, self.user_bri, self.lux));
+        }
+        if was_idle {
+            self.step_fade();
+        }
+    }
+
+    fn step_fade(&mut self) {
+        let cur = self.leds.level_last;
+        let next = if cur < self.target_level {
+            cur + 1
+        } else if cur > self.target_level {
+            cur - 1
+        } else {
+            self.timers.cancel(Timer::Fade);
+            return;
+        };
+        self.leds.set_level(next);
+        if next != self.target_level {
+            self.timers.set(Timer::Fade, FADE_STEP_MS);
+        } else {
+            self.timers.cancel(Timer::Fade);
         }
     }
 
@@ -813,9 +876,14 @@ impl Clock {
                 self.apply_level();
             }
             Cmd::SetAmbientLux(lux) => {
+                let first = self.lux < 0.0;
                 self.lux = lux.max(0.0);
                 self.dimmer.update(self.lux);
-                self.apply_level();
+                if first {
+                    self.apply_level();
+                } else {
+                    self.fade_level();
+                }
             }
             Cmd::SetAutoBrightness(on) => {
                 self.auto_bri = on;
@@ -853,13 +921,22 @@ impl Clock {
             tokio::select! {
                 biased;
                 t = self.timers.next() => {
-                    if t == Timer::Tick {
-                        self.refreshes = self.refreshes.wrapping_add(1);
-                        if self.refreshes.is_multiple_of(FULL_REWRITE_TICKS) {
-                            self.leds.forget_written();
+                    match t {
+                        Timer::Tick => {
+                            self.refreshes = self.refreshes.wrapping_add(1);
+                            if self.refreshes.is_multiple_of(FULL_REWRITE_TICKS) {
+                                self.leds.forget_written();
+                            }
+                            self.refresh();
+                        }
+                        Timer::Anim => self.refresh(),
+                        Timer::Fade => {
+                            self.step_fade();
+                            if !self.leds.chip_current {
+                                self.refresh();
+                            }
                         }
                     }
-                    self.refresh();
                 }
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.handle(cmd),
@@ -917,6 +994,7 @@ pub fn spawn(model: &'static Model) -> ClockHandle {
         lux: -1.0,
         dimmer: AmbientDimmer::new(),
         auto_bri: true,
+        target_level: 255,
         refreshes: 0,
         timers: Timers::new(),
     };
