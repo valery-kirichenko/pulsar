@@ -140,7 +140,7 @@ flowchart LR
   убирать.
 - Расстановку `mul_add` фиксируют golden-тесты: `pulsar-audio` `tests/spectrum_golden.rs`,
   `pulsar-clock` `clock_fx.rs`, `pulsar-hw` `led_fx/tests.rs`, `pulsar-media`
-  `tests/mixer_golden.rs`, `pulsar-core` `ambient.rs`. Без теста, но по тому же правилу: уровень
+  `tests/mixer_golden.rs`. Без теста, но по тому же правилу: уровень
   wake (`frontend.rs`, `mean_square`), энергии `ww_offline`, матрица цвета корпуса (`leds.rs`),
   диапазоны музыки часов (`clock.rs`), число громкости на часах (`controller/media.rs`).
 - armhf-сборка даёт аппаратный `vfma` для `mul_add` только с `-C target-cpu=cortex-a53` (его

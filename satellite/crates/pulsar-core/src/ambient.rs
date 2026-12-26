@@ -1,16 +1,22 @@
-/// Ambient-light dimming factor shared by the clock and the LED ring: log-shaped (dark room
-/// ~0.02, 10 lx ~0.4, >= 500 lx full), low-pass filtered, with hysteresis so that sensor noise
-/// around a step boundary does not make the LEDs flicker between two levels.
+/// Коэффициент автояркости для часов и кольца светодиодов: логарифмическая кривая с гаммой 2
+/// (темнота ~0.02, 10 lx ~0.17, 50 lx ~0.41, >= 500 lx — 1.0), 25-й процентиль по скользящему
+/// окну и задержка подтверждения (debounce), чтобы вспышки телевизора в тёмной комнате не дёргали
+/// яркость.
 #[derive(Clone, Debug)]
 pub struct AmbientDimmer {
-    smooth: f32,
+    buf: [f32; WINDOW],
+    len: usize,
+    head: usize,
     out: f32,
-    primed: bool,
+    /// Подряд идущие замеры за пределами гистерезиса: > 0 вверх, < 0 вниз, 0 в зоне.
+    pending: i8,
 }
 
-/// ~6 s time constant at one reading per 2 s.
-const ALPHA: f32 = 0.3;
+/// 8 замеров × 2 с = 16 с: короткие яркие сцены не поднимают 25-й процентиль.
+const WINDOW: usize = 8;
 const HYSTERESIS: f32 = 0.03;
+/// 2 замера × 2 с = 4 с стабильного выхода за гистерезис до смены целевого уровня.
+const DEBOUNCE: i8 = 2;
 
 impl Default for AmbientDimmer {
     fn default() -> Self {
@@ -21,29 +27,65 @@ impl Default for AmbientDimmer {
 impl AmbientDimmer {
     pub fn new() -> Self {
         Self {
-            smooth: 1.0,
+            buf: [1.0; WINDOW],
+            len: 0,
+            head: 0,
             out: 1.0,
-            primed: false,
+            pending: 0,
         }
     }
 
-    /// Feeds a lux reading (polled every ~2 s); true if `factor()` changed.
+    /// Передаёт очередной замер освещённости (раз в ~2 с); true, если `factor()` изменился.
     pub fn update(&mut self, lux: f32) -> bool {
-        let a = (1.0 + lux.max(0.0)).log10() / 501f32.log10();
-        // The C++ station builds (clang -ffp-contract=on, aarch64 / cortex-a53) fused both
-        // `a + b * c` below into one FMA; mul_add keeps their rounding.
-        let target = a.min(1.0).mul_add(0.98, 0.02);
-        self.smooth = if self.primed {
-            (target - self.smooth).mul_add(ALPHA, self.smooth)
-        } else {
-            target
-        };
-        if self.primed && (self.smooth - self.out).abs() <= HYSTERESIS {
+        let a = ((1.0 + lux.max(0.0)).log10() / 501f32.log10()).min(1.0);
+        // Гамма 2 сжимает нижнюю часть шкалы (отсветы экрана при 5–15 lx не дают 40% яркости).
+        let target = 0.02 + 0.98 * a * a;
+
+        self.buf[self.head] = target;
+        self.head = (self.head + 1) % WINDOW;
+        if self.len == 0 {
+            self.len = 1;
+            self.out = target;
+            return true;
+        }
+        if self.len < WINDOW {
+            self.len += 1;
+        }
+
+        let goal = self.percentile25();
+        let diff = goal - self.out;
+        if diff.abs() <= HYSTERESIS {
+            self.pending = 0;
             return false;
         }
-        self.primed = true;
-        self.out = self.smooth;
+        if diff > 0.0 {
+            self.pending = if self.pending > 0 {
+                self.pending.saturating_add(1)
+            } else {
+                1
+            };
+        } else {
+            self.pending = if self.pending < 0 {
+                self.pending.saturating_sub(1)
+            } else {
+                -1
+            };
+        }
+        if self.pending.abs() < DEBOUNCE {
+            return false;
+        }
+
+        self.out = goal;
+        self.pending = 0;
         true
+    }
+
+    /// 25-й процентиль текущих замеров окна (фоновый уровень комнаты, невосприимчивый к вспышкам).
+    fn percentile25(&self) -> f32 {
+        let mut sorted = self.buf;
+        let slice = &mut sorted[..self.len];
+        slice.sort_unstable_by(f32::total_cmp);
+        slice[self.len / 4]
     }
 
     /// 1 until the first reading.
@@ -77,49 +119,108 @@ mod tests {
     }
 
     #[test]
-    fn later_readings_are_smoothed() {
+    fn tv_flashes_in_dark_room_do_not_change_level() {
         let mut d = AmbientDimmer::new();
-        d.update(500.0);
+        // Устоявшаяся темнота.
+        for _ in 0..WINDOW {
+            d.update(0.0);
+        }
+        assert!(close(d.factor(), 0.02));
+
+        // Динамичные сцены ТВ: серии ярких вспышек до 30 lx, прерываемые тёмными кадрами.
+        let pattern = [15.0, 30.0, 0.2, 25.0, 10.0, 0.0, 30.0, 0.3];
+        for _ in 0..5 {
+            for &lux in &pattern {
+                assert!(!d.update(lux), "unexpected change at lux={lux}");
+                assert!(close(d.factor(), 0.02));
+            }
+        }
+    }
+
+    #[test]
+    fn steady_light_waits_for_debounce_then_updates() {
+        let mut d = AmbientDimmer::new();
+        for _ in 0..WINDOW {
+            d.update(0.0);
+        }
+        assert!(close(d.factor(), 0.02));
+
+        // Включили свет (500 lx -> 1.0): 25-й процентиль поднимется после 6 замеров,
+        // затем debounce (2 замера) — на 7-м замере целевой уровень обновляется до 1.0.
+        let mut first_change = None;
+        for step in 1..=15 {
+            if d.update(500.0) {
+                first_change = Some(step);
+                break;
+            }
+        }
+        assert_eq!(first_change, Some(7));
+        assert!(close(d.factor(), 1.0));
+        assert!(!d.update(500.0));
+    }
+
+    #[test]
+    fn turning_off_light_waits_for_debounce_then_dims() {
+        let mut d = AmbientDimmer::new();
+        for _ in 0..WINDOW {
+            d.update(500.0);
+        }
+        assert!(close(d.factor(), 1.0));
+
+        // Выключили свет (0 lx): 25-й процентиль падает на 3-м замере,
+        // debounce 2 замера -> обновление на 4-м замере.
+        for _ in 0..3 {
+            assert!(!d.update(0.0));
+        }
         assert!(d.update(0.0));
-        assert!(close(d.factor(), 1.0 + 0.3 * (0.02 - 1.0)));
-        assert!(d.update(0.0));
-        assert!(close(d.factor(), 0.706 + 0.3 * (0.02 - 0.706)));
+        assert!(close(d.factor(), 0.02));
+        assert!(!d.update(0.0));
     }
 
     #[test]
     fn hysteresis_holds_small_changes() {
         let mut d = AmbientDimmer::new();
         d.update(0.0);
-        // 0.5 lx targets ~0.0839: the first step moves the smoothed value only ~0.019.
-        assert!(!d.update(0.5));
-        assert!(close(d.factor(), 0.02));
-        // The second step accumulates past 0.03 from the shown value.
-        assert!(d.update(0.5));
-        assert!(close(d.factor(), 0.0526));
-        // Small steps back down stay within the band again.
-        assert!(!d.update(0.4));
-        assert!(close(d.factor(), 0.0526));
+        // 0.1 lx даёт target ~0.035 — в пределах HYSTERESIS = 0.03 от 0.02.
+        for _ in 0..20 {
+            assert!(!d.update(0.1));
+            assert!(close(d.factor(), 0.02));
+        }
     }
 
-    /// Readings where the fused and the unfused arithmetic round differently; expected bits
-    /// from the C++ `AmbientDimmer` built with FMA contraction (unfused it gives 3cbae0ea,
-    /// 3ccdc4b0, 3d6e24a3, 3d4d3b5a).
     #[test]
-    fn rounds_like_the_fused_cxx_build() {
-        let first = |lux: u32| {
-            let mut d = AmbientDimmer::new();
-            d.update(f32::from_bits(lux));
-            d.factor().to_bits()
-        };
-        assert_eq!(first(0x3c93_74bd), 0x3cba_e0eb); // 0.018 lx
-        assert_eq!(first(0x3d07_2b02), 0x3ccd_c4af); // 0.033 lx
-        let second = |lux: u32| {
-            let mut d = AmbientDimmer::new();
-            d.update(0.0);
-            d.update(f32::from_bits(lux));
-            d.factor().to_bits()
-        };
-        assert_eq!(second(0x3f9e_b852), 0x3d6e_24a5); // 1.24 lx
-        assert_eq!(second(0x3f63_d70a), 0x3d4d_3b59); // 0.89 lx
+    fn gamma2_curve_at_mid_lux() {
+        let mut d = AmbientDimmer::new();
+        d.update(10.0);
+        // (log10(11) / log10(501))^2 * 0.98 + 0.02 ≈ 0.166
+        assert!((d.factor() - 0.166).abs() < 0.005, "got {}", d.factor());
+
+        let mut d = AmbientDimmer::new();
+        d.update(50.0);
+        // (log10(51) / log10(501))^2 * 0.98 + 0.02 ≈ 0.411
+        assert!((d.factor() - 0.411).abs() < 0.005, "got {}", d.factor());
+    }
+
+    #[test]
+    fn handles_non_finite_and_resets_pending_on_brief_spike() {
+        let mut d = AmbientDimmer::new();
+        assert!(d.update(f32::NAN));
+        assert!(close(d.factor(), 0.02));
+        let mut d = AmbientDimmer::new();
+        assert!(d.update(f32::INFINITY));
+        assert!(close(d.factor(), 1.0));
+
+        // Выход за порог на один замер (pending = 1) сбрасывается при возврате в темноту.
+        let mut d = AmbientDimmer::new();
+        assert!(d.update(0.0));
+        for _ in 0..3 {
+            assert!(!d.update(500.0));
+        }
+        // На 3-м замере len = 4, sorted[1] = 1.0 (pending = 1); следующий 0.0 возвращает
+        // sorted[1] к 0.02 и сбрасывает pending.
+        assert!(!d.update(0.0));
+        assert!(close(d.factor(), 0.02));
+        assert!(!d.update(500.0));
+        assert!(close(d.factor(), 0.02));
     }
 }
